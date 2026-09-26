@@ -33,7 +33,7 @@ def test_guarded_review_back_sync_and_partial_export(tmp_path):
     )
     write_csv(project / "translations.csv", [{"en": "Pay {n}", "fr": "Payer {n}"}, {"en": "Blank", "fr": ""}])
     write_csv(tmp_path / "catalog.csv", [{"en": "Pay {n}", "fr": "Ancien {n}"}, {"en": "Blank", "fr": "Legacy"}, {"en": "Host only", "fr": "Garder"}])
-    (project / "fr/progress.json").write_text(json.dumps({"Pay {n}": "Payer {n}"}), encoding="utf-8")
+    (project / "fr/progress.json").write_text(json.dumps({"Zebra": "Zèbre", "Pay {n}": "Payer {n}", "Apple": "Pomme"}), encoding="utf-8")
     (tmp_path / "tradusco.config.json").write_text(
         json.dumps({"projectDir": ".tradusco/shop", "sourceCsv": "catalog.csv"}), encoding="utf-8"
     )
@@ -43,6 +43,7 @@ def test_guarded_review_back_sync_and_partial_export(tmp_path):
     assert json.loads(run_tool(tmp_path, "apply", "--edits", str(edits)).stdout)["applied"] == 1
     run_tool(tmp_path, "apply", "--edits", str(edits), "--write")
     assert json.loads((project / "editorial.json").read_text()) == {"fr": {"Pay {n}": "Régler {n}"}}
+    assert list(json.loads((project / "fr/progress.json").read_text())) == ["Zebra", "Pay {n}", "Apple"]
 
     conflict = tmp_path / "conflict.json"
     conflict.write_text(json.dumps([{"source": "Pay {n}", "language": "fr", "from": "Payer {n}", "to": "Autre {n}"}]), encoding="utf-8")

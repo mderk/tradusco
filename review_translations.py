@@ -20,7 +20,7 @@ def read_json(path: Path, fallback):
 def write_json(path: Path, value) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.NamedTemporaryFile("w", encoding="utf-8", delete=False, dir=path.parent) as f:
-        json.dump(value, f, ensure_ascii=False, indent=2, sort_keys=True)
+        json.dump(value, f, ensure_ascii=False, indent=2)
         f.write("\n")
         temporary = Path(f.name)
     os.replace(temporary, path)

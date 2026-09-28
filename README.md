@@ -289,6 +289,8 @@ Audit a Tradusco project for:
 - placeholder / Lingui-tag mismatches (`{name}`, `<0>...</0>`)
 - drift between `translations.csv` and per-locale `<lang>/progress.json`
 - UI labels that grew too long to fit their widget (reported as `long_labels`)
+- applicable glossary forms, including embedded names/brands (`mode: word`)
+- advisory changes in numbers/percentages, links and long unchanged prose
 
 ```bash
 python audit_translations.py --project-dir .tradusco/myproject
@@ -299,6 +301,30 @@ Fail CI/build if issues exist:
 ```bash
 python audit_translations.py --project-dir .tradusco/myproject --fail
 ```
+
+For a findings-only report in the current translation scope:
+
+```bash
+python audit_translations.py --project-dir .tradusco/myproject \
+  --langs ru,ja --only-keys-file keys.json --issues-only --json
+```
+
+Each finding includes key/source, language, severity, code, reason, translation
+and expected value/forms. Number formatting, length, unchanged prose, missing
+progress for a valid CSV translation and legacy `stem` misses are warnings.
+Names/brands use explicit approved forms in `word` rules; `exact` still applies
+only to a whole source phrase. Prompt preparation and lint share the matcher.
+Project `config.json` may list intentional unchanged phrases under
+`"lint": {"unchangedSources": ["Example unchanged phrase"]}`.
+
+The runner saves `lint-report.json` and selected source phrases in `run-keys.json`.
+It blocks delivery on exact errors, and guarded `review_translations.py export`
+also checks actually changed cells. After reference review and translation,
+review findings, then deliver the same keys/locales with `--skip-translate`.
+`--remember-glossary` records the audited rules per locale in `lint-glossary.json`;
+later rule changes also inspect affected existing phrases outside selected keys.
+The first scoped audit establishes the baseline without scanning unrelated history.
+A clean lint report does not establish semantic quality.
 
 #### Length control
 

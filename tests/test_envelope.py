@@ -103,6 +103,8 @@ def test_prompt_selection_and_lint_share_glossary_matching():
             "source": "Chaos Faction",
             "translation": "Facción del desorden",
             "expected": "Caos",
+            "severity": "warning",
+            "allowed_forms": ["Caos"],
         }
     ]
     assert glossary_coverage(glossary, (row["en"] for row in rows)) == [

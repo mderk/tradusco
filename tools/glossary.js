@@ -7,7 +7,7 @@ const path = require("node:path");
 const { spawnSync } = require("node:child_process");
 const { parseObjects } = require("./lib/csv");
 
-const MODES = new Set(["exact", "stem", "keep", "skip"]);
+const MODES = new Set(["exact", "word", "stem", "keep", "skip"]);
 const TERM = /\b[A-Z][a-z]{2,}(?:\s+(?:of|the|and|to)\s+[A-Z]?[a-z]{2,}|\s+[A-Z][a-z]{2,})*/g;
 
 function args(argv) {
@@ -178,11 +178,14 @@ function lintFindings(state) {
   return runPython(state);
 }
 
-function lint(state, json = false) {
-  const findings = lintFindings(state);
-  if (json) console.log(JSON.stringify(findings, null, 2));
+function lint(state, options) {
+  const extra = [];
+  if (options.langs || options.languages) extra.push("--languages", String(options.langs || options.languages));
+  if (options["only-keys-file"]) extra.push("--only-keys-file", path.resolve(state.root, String(options["only-keys-file"])));
+  const findings = runPython(state, ...extra);
+  if (options.json) console.log(JSON.stringify(findings, null, 2));
   else console.log(`glossary findings: ${findings.length}`);
-  return findings.length ? 1 : 0;
+  return findings.some((finding) => finding.severity === "error") ? 1 : 0;
 }
 
 function submit(state, options) {
@@ -271,7 +274,7 @@ function main() {
   if (command === "next") return next(state, options);
   if (command === "submit") return submit(state, options);
   if (command === "reopen") return reopen(state, options);
-  if (command === "lint") process.exitCode = lint(state, options.json);
+  if (command === "lint") process.exitCode = lint(state, options);
   else throw new Error(`unknown command: ${command}`);
 }
 

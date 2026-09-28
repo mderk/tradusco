@@ -93,7 +93,7 @@ function status(state) {
   const file = path.join(state.projectDir, config.sourceFile || "translations.csv");
   if (!fs.existsSync(file)) return console.log("status: project source not synced");
   const rows = parseObjects(fs.readFileSync(file, "utf8")).rows.filter((row) => row[config.baseLanguage || state.base]);
-  const languages = (config.languages || state.config.locales || []).filter((lang) => lang !== (config.baseLanguage || state.base));
+  const languages = state.languages || String(state.options.langs || state.options.lang || (config.languages || state.config.locales || []).filter((lang) => lang !== (config.baseLanguage || state.base)).join(",")).split(",").filter(Boolean);
   const counts = Object.fromEntries(languages.map((lang) => [lang, rows.filter((row) => String(row[lang] || "").trim()).length]));
   const onlyFile = state.options["only-keys-file"] && path.resolve(state.root, String(state.options["only-keys-file"]));
   const onlyValue = onlyFile ? readJson(onlyFile, null) : null;
@@ -113,6 +113,58 @@ function verifyArtifacts(state) {
   if (!Array.isArray(keys) || keys.some((key) => typeof key !== "string")) throw new Error("artifactKeysCommand must output a JSON array of source keys");
   const present = new Set(keys), missing = expected.filter((key) => !present.has(key));
   if (missing.length) throw new Error(`delivery artifact missing keys: ${missing.slice(0, 20).map(JSON.stringify).join(", ")}`);
+}
+
+function selectScope(state) {
+  const config = readJson(path.join(state.projectDir, "config.json"), {});
+  state.locales = String(state.options.langs || state.options.lang || (state.config.locales || config.languages?.filter((lang) => lang !== state.base) || []).join(","));
+  state.languages = state.locales.split(",").map((lang) => lang.trim()).filter(Boolean);
+  const known = config.languages || state.config.locales || [];
+  if (state.languages.some((lang) => !known.includes(lang) || lang === state.base)) throw new Error("unknown translation locales");
+  state.scopeFile = path.join(state.projectDir, "run-keys.json");
+  state.keyFile = state.options["only-keys-file"] ? path.resolve(state.root, String(state.options["only-keys-file"])) : null;
+  const file = path.join(state.projectDir, config.sourceFile || "translations.csv");
+  if (!fs.existsSync(file)) {
+    if (!state.options["dry-run"] && (!state.options["skip-audit"] || !state.options["skip-translate"] || !state.options["skip-delivery"])) throw new Error("project source not synced");
+    return;
+  }
+  state.rowsBefore = parseObjects(fs.readFileSync(file, "utf8")).rows;
+  const sources = new Set(state.rowsBefore.map((row) => row[state.base]).filter(Boolean));
+  const host = new Map(parseObjects(fs.readFileSync(state.sourceCsv, "utf8")).rows.map((row) => [row[state.base], row]));
+  const previous = state.options["skip-translate"] && !state.options["skip-delivery"] ? readJson(state.scopeFile) : null;
+  const keys = state.keyFile ? readJson(state.keyFile) : previous || state.rowsBefore.filter((row) => state.options.regenerate || state.languages.some((lang) => !String(row[lang] || "").trim() || row[lang] !== host.get(row[state.base])?.[lang])).map((row) => row[state.base]).filter(Boolean);
+  if (!Array.isArray(keys) || keys.some((key) => typeof key !== "string" || !key || !sources.has(key))) throw new Error("selected keys must be a JSON array of existing non-empty source phrases");
+  state.selectedKeys = new Set(keys);
+  state.projectCsv = file;
+}
+
+function persistScope(state) {
+  if (state.options["dry-run"] || !state.selectedKeys) return;
+  // A full translation can repair invalid/cached values beyond initially empty cells.
+  if (!state.keyFile && !state.options["skip-translate"]) {
+    const before = new Map(state.rowsBefore.map((row) => [row[state.base], row]));
+    for (const row of parseObjects(fs.readFileSync(state.projectCsv, "utf8")).rows) {
+      if (row[state.base] && state.languages.some((lang) => row[lang] !== before.get(row[state.base])?.[lang])) state.selectedKeys.add(row[state.base]);
+    }
+  }
+  const temporary = `${state.scopeFile}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify([...state.selectedKeys], null, 2)}\n`);
+  fs.renameSync(temporary, state.scopeFile);
+  state.keyFile = state.scopeFile;
+}
+
+function audit(state) {
+  const command = [state.python, path.join(state.traduscoRoot, "audit_translations.py"), "--project-dir", state.projectDir, "--langs", state.locales, "--issues-only", "--json", "--remember-glossary",
+    ...(state.keyFile ? ["--only-keys-file", state.keyFile] : [])];
+  const output = run(state, command, { capture: true, echo: false });
+  if (state.options["dry-run"]) return;
+  const report = JSON.parse(output);
+  const file = path.join(state.projectDir, "lint-report.json"), temporary = `${file}.tmp`;
+  fs.writeFileSync(temporary, `${JSON.stringify(report, null, 2)}\n`);
+  fs.renameSync(temporary, file);
+  console.log(`lint: ${report.errors} errors, ${report.warnings} warnings; report ${file}`);
+  for (const item of report.issues) console.log(JSON.stringify(item));
+  if (report.errors && !state.options["skip-delivery"]) throw new Error("delivery blocked by lint errors; inspect lint-report.json");
 }
 
 function main() {
@@ -143,10 +195,11 @@ function main() {
         run(state, [process.execPath, path.join(state.traduscoRoot, "tools", "context.js"), "apply", "--write", "--expect", revision, "--config", state.configFile]);
       }
     });
+    selectScope(state);
     stage(state, "translate", options["skip-translate"], () => {
       const translate = config.translate || {};
       if (Object.hasOwn(translate, "regenerateLangs")) throw new Error("translate.regenerateLangs was replaced by translate.protectLangs; list protected locales instead");
-      const locales = String(options.langs || options.lang || (config.locales || []).join(","));
+      const locales = state.locales;
       if (!locales) throw new Error("no translation locales selected");
       const targets = new Set(locales.split(",").map((lang) => lang.trim()));
       const references = (translate.referenceLangs || []).filter((lang) => !targets.has(lang));
@@ -157,12 +210,13 @@ function main() {
       }
       run(state, [state.python, "-u", path.join(state.traduscoRoot, "translate.py"), "-p", state.projectDir, "-l", locales, "-m", String(options.model || translate.model || "gemini"), "--method", String(translate.method || "auto"), "-b", String(translate.batchSize || 50), "--batch-max-input-tokens", String(translate.batchMaxInputTokens || 65536), "--request-timeout", String(translate.requestTimeout || 120), "-r", String(translate.retries ?? 3), "-d", String(translate.delaySeconds ?? 1), ...(references.length ? ["--reference-langs", references.join(",")] : []), ...(options.regenerate ? ["--regenerate"] : []), ...(options["only-keys-file"] ? ["--only-keys-file", path.resolve(state.root, String(options["only-keys-file"]))] : [])]);
     });
-    stage(state, "audit", options["skip-audit"], () => run(state, [state.python, path.join(state.traduscoRoot, "audit_translations.py"), "--project-dir", state.projectDir]));
+    persistScope(state);
+    stage(state, "audit", options["skip-audit"], () => audit(state));
     stage(state, "delivery", options["skip-delivery"], () => {
       const review = path.join(state.traduscoRoot, "review_translations.py");
-      const locales = String(options.langs || options.lang || (config.locales || []).join(","));
+      const locales = state.locales;
       if (!locales) throw new Error("no delivery locales selected");
-      const exportArgs = ["--config", state.configFile, "--langs", locales];
+      const exportArgs = ["--config", state.configFile, "--langs", locales, ...(state.keyFile ? ["--only-keys-file", state.keyFile] : [])];
       const preview = run(state, [state.python, review, "export", ...exportArgs], { capture: true, echo: false });
       if (!options["dry-run"]) run(state, [state.python, review, "export", "--write", "--expect", JSON.parse(preview).revision, ...exportArgs]);
       state.env.TRADUSCO_LANGS = locales;

@@ -11,6 +11,7 @@ from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
 from lib.utils import placeholders_match, validate_translation_text
+from lib.lint import issue_report, lint_rows, load_keys, select_rows
 
 
 def read_json(path: Path, fallback):
@@ -77,9 +78,13 @@ def writer_lock(project: Path):
 class State:
     def __init__(self, config_path: Path):
         integration = read_json(config_path, {})
+        self.config_path = config_path
         self.root = config_path.parent
         self.project = (self.root / integration.get("projectDir", "project")).resolve()
         config = read_json(self.project / "config.json", {})
+        self.config = config
+        self.glossary_file = (self.root / integration.get("glossaryFile", str(self.project / "glossary.json"))).resolve()
+        self.only_keys: set[str] | None = None
         self.project_csv = self.project / config.get("sourceFile", "translations.csv")
         self.catalog = (self.root / integration.get("sourceCsv", self.project_csv)).resolve()
         self.base = config.get("baseLanguage", integration.get("baseCol", "en"))
@@ -161,6 +166,9 @@ def differences(state: State, direction: str):
         raise SystemExit(f"missing language columns: {', '.join(missing)}")
     changes = []
     shared = project.keys() & catalog.keys()
+    if direction == "export" and state.only_keys is not None:
+        select_rows(list(project.values()), state.base, state.only_keys)
+        shared &= state.only_keys
     # Row context is resolved inside Tradusco (provider, manual decisions); the
     # host table is what reviewers read, so export hands it back as well.
     exported = [*state.languages, *(["context"] if direction == "export" and "context" in project_fields and "context" in catalog_fields else [])]
@@ -194,15 +202,26 @@ def untranslated_sources(state: State, changes: list[dict]) -> list[str]:
 
 def sync(state: State, command: str, write: bool, expected: str | None) -> dict:
     with writer_lock(state.project) if write else nullcontext():
-        current_revision = revision(state.project_csv, state.catalog)
+        inputs = [state.project_csv, state.catalog, state.config_path, state.project / "config.json"]
+        if state.glossary_file.exists():
+            inputs.append(state.glossary_file)
+        current_revision = revision(*inputs)
         changes, unmanaged = differences(state, command)
         result = {"revision": current_revision, "changes": len(changes), "unmanaged": unmanaged, "edits": changes[:20]}
         if command == "back-sync":
             result["untranslated_sources"] = untranslated_sources(state, changes)
+        else:
+            _, rows = read_csv(state.project_csv)
+            cells = {(edit["source"], edit["language"]) for edit in changes if edit["language"] in state.languages}
+            findings = lint_rows(rows, state.base, state.languages, state.config,
+                                 read_json(state.glossary_file, {}), only_cells=cells)
+            result["lint"] = issue_report(findings, keys=list(dict.fromkeys(edit["source"] for edit in changes)), languages=state.languages)
         if not write:
             return result
         if expected != current_revision:
             raise SystemExit("input revision changed; preview again")
+        if command == "export" and result["lint"]["errors"]:
+            raise SystemExit("export blocked by lint errors: " + json.dumps(result["lint"], ensure_ascii=False))
         if command == "back-sync":
             result.update(apply_edits(state, changes, True))
             return result
@@ -222,8 +241,13 @@ def main() -> int:
     parser.add_argument("--write", action="store_true")
     parser.add_argument("--expect")
     parser.add_argument("--langs", help="Comma-separated locales for export")
+    parser.add_argument("--only-keys-file", type=Path, help="Export only selected source phrases")
     args = parser.parse_args()
     state = State(Path(args.config).resolve())
+    if args.only_keys_file:
+        if args.command != "export":
+            raise SystemExit("--only-keys-file is supported only for export")
+        state.only_keys = load_keys(args.only_keys_file)
     if args.langs:
         if args.command != "export":
             raise SystemExit("--langs is supported only for export")

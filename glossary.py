@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from lib.glossary import glossary_coverage, lint_glossary
+from lib.lint import load_keys, select_rows
 
 
 def main() -> int:
@@ -18,6 +19,7 @@ def main() -> int:
     parser.add_argument("--languages", default="")
     parser.add_argument("--coverage", action="store_true")
     parser.add_argument("--json", action="store_true")
+    parser.add_argument("--only-keys-file", type=Path)
     args = parser.parse_args()
 
     config = json.loads((args.project_dir / "config.json").read_text(encoding="utf-8"))
@@ -31,6 +33,7 @@ def main() -> int:
         encoding="utf-8", newline=""
     ) as source:
         rows = list(csv.DictReader(source))
+    rows = select_rows(rows, config["baseLanguage"], load_keys(args.only_keys_file))
     if args.coverage:
         coverage = glossary_coverage(
             glossary, (row.get(config["baseLanguage"], "") for row in rows)
@@ -42,6 +45,9 @@ def main() -> int:
         for language in config["languages"]
         if language != config["baseLanguage"]
     ]
+    unknown = set(languages) - (set(config["languages"]) - {config["baseLanguage"]})
+    if unknown:
+        raise ValueError(f"unknown glossary locales: {sorted(unknown)!r}")
     findings = lint_glossary(glossary, rows, config["baseLanguage"], languages)
     if args.json:
         print(json.dumps(findings, ensure_ascii=False, indent=2))
@@ -52,7 +58,7 @@ def main() -> int:
                 f"{finding['language']} · {finding['term']}: "
                 f"{finding['translation']} (expected {finding['expected']})"
             )
-    return 1 if findings else 0
+    return 1 if any(finding["severity"] == "error" for finding in findings) else 0
 
 
 if __name__ == "__main__":

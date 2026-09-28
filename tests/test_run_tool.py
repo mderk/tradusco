@@ -9,6 +9,41 @@ ROOT = Path(__file__).parents[1]
 TOOL = ROOT / "tools" / "run.js"
 
 
+def test_scoped_runner_blocks_errors_and_delivers_warnings(tmp_path):
+    engine = tmp_path / "project"
+    engine.mkdir()
+    columns = ["en", "ru", "ja"]
+    rows = [{"en": "Get 50 and {n}", "ru": "Получи 55", "ja": ""},
+            {"en": "Old {n}", "ru": "Старое", "ja": ""}]
+    def write_csv(file, values):
+        with file.open("w", newline="") as output:
+            writer = csv.DictWriter(output, fieldnames=columns)
+            writer.writeheader()
+            writer.writerows(values)
+    write_csv(engine / "translations.csv", rows)
+    write_csv(tmp_path / "source.csv", [{**row, "ru": ""} for row in rows])
+    (engine / "config.json").write_text(json.dumps({"baseLanguage": "en", "languages": columns}))
+    (tmp_path / "tradusco.config.json").write_text(json.dumps({"traduscoRoot": str(ROOT), "projectDir": "project", "sourceCsv": "source.csv", "locales": ["ru", "ja"]}))
+    (tmp_path / "keys.json").write_text(json.dumps([rows[0]["en"]]))
+    args = ("--skip-extract", "--skip-sync", "--skip-glossary", "--skip-context", "--skip-translate", "--langs", "ru", "--only-keys-file", "keys.json")
+    before = (tmp_path / "source.csv").read_bytes()
+    blocked = run_tool(tmp_path, *args, check=False)
+    assert blocked.returncode == 1 and "delivery blocked" in blocked.stderr
+    assert (tmp_path / "source.csv").read_bytes() == before
+    report = json.loads((engine / "lint-report.json").read_text())
+    assert report["scope"] == {"keys": [rows[0]["en"]], "languages": ["ru"]}
+    rows[0]["ru"] = "Получи 55 и {n}"
+    write_csv(engine / "translations.csv", rows)
+    delivered = run_tool(tmp_path, *args)
+    assert "delivery: done" in delivered.stdout
+    report = json.loads((engine / "lint-report.json").read_text())
+    assert report["errors"] == 0 and report["warnings"] == 1
+    assert report["issues"][0]["code"] == "numbers"
+    assert "Получи 55 и {n}" in (tmp_path / "source.csv").read_text()
+    assert "Старое" not in (tmp_path / "source.csv").read_text()
+    assert not (engine / ".run.lock").exists()
+
+
 def run_tool(project: Path, *args: str, check: bool = True):
     return subprocess.run(
         ["node", str(TOOL), *args, "--config", str(project / "tradusco.config.json")],
@@ -68,7 +103,7 @@ module.exports = {
     )
     assert "status: project source not synced" in default_run.stdout
 
-    result = run_tool(tmp_path, "--skip-extract", "--skip-glossary", "--skip-translate")
+    result = run_tool(tmp_path, "--skip-extract", "--skip-glossary", "--skip-translate", "--skip-delivery")
     assert "sync: done" in result.stdout
     assert "context: done" in result.stdout
     assert "status: rows 1; fr 0/1" in result.stdout

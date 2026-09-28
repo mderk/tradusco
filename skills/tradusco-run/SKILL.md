@@ -26,8 +26,17 @@ through that root. Never print the environment file or API keys.
    model envelopes.
 6. If the request authorizes translation, run the same scope without
    `--dry-run`. A normal run repeats deterministic preparation before model work,
-   then audits and delivers. Do not broaden `--regenerate` or bypass
-   `protectLangs`.
+   then audits and delivers. For work requiring reference review, translate
+   references first, review them with project context, then translate remaining
+   locales in the same source-key scope, using `--skip-delivery` at both stages.
+   Do not broaden `--regenerate` or bypass `protectLangs`.
+   Inspect `<projectDir>/lint-report.json`: it contains only findings, scoped to
+   selected keys/locales plus existing phrases affected by changed glossary
+   rules. Exact errors block delivery; warnings require focused review, never
+   automatic edits or paid retries. A clean report does not prove semantic quality.
+   After reviewing findings, deliver with `--skip-translate` and the same explicit
+   key/locale selection. `run-keys.json` remembers the last scope for resume;
+   explicit keys take precedence. Do not require rereading every target translation.
 7. For a run expected to exceed one minute, use a PTY and verify the process exit
    and removal of `<projectDir>/.run.lock`. On partial failure, inspect the audit
    and locale `failures.jsonl`; retry the same bounded scope only when persisted

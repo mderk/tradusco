@@ -8,8 +8,9 @@ from collections import Counter, defaultdict
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from lib.glossary import glossary_fingerprints, glossary_rules, lint_glossary
+from lib.lint import issue, issue_report, length_options, lint_rows, load_keys, select_rows
 from lib.utils import (
-    LENGTH_DEFAULTS,
     is_valid_translation as _is_valid_translation,
     length_within_limit as _length_within_limit,
     looks_like_json_artifact as _looks_like_json_artifact,
@@ -77,40 +78,21 @@ class ProjectReport:
     duplicate_key_values: int = 0
 
     per_language: list[LangReport] = field(default_factory=list)
+    issues: list[dict] = field(default_factory=list)
+    checked_keys: list[str] = field(default_factory=list)
 
 
-def _length_options(config: dict, lang: str) -> dict | None:
-    """
-    Per-language length settings from config.json:
-
-        "lengthCheck": {
-          "enabled": true,
-          "maxRatio": 1.9,
-          "perLang": { "de": { "maxRatio": 2.2 } }
-        }
-
-    Returns ``None`` when the check is switched off for this language.
-    """
-    section = config.get("lengthCheck")
-    if section is None:
-        section = {}
-    if not isinstance(section, dict):
-        return None
-    if section.get("enabled") is False:
-        return None
-
-    per_lang = section.get("perLang") or {}
-    override = per_lang.get(lang) if isinstance(per_lang, dict) else None
-    if isinstance(override, dict) and override.get("enabled") is False:
-        return None
-
-    opts = {k: v for k, v in section.items() if k in LENGTH_DEFAULTS}
-    if isinstance(override, dict):
-        opts.update({k: v for k, v in override.items() if k in LENGTH_DEFAULTS})
-    return opts
+def _lint_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    value = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(value, dict):
+        raise ValueError(f"expected a JSON object: {path}")
+    return value
 
 
-def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: int) -> ProjectReport:
+def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: int,
+                  only_keys: set[str] | None = None) -> ProjectReport:
     config_path = project_dir / "config.json"
     if not config_path.exists():
         raise SystemExit(f"config.json not found under: {project_dir}")
@@ -131,12 +113,17 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
 
     all_langs = [lang for lang in config_langs if lang != base_col]
     if langs:
+        unknown = set(langs) - set(all_langs)
+        if unknown:
+            raise ValueError(f"unknown audit locales: {sorted(unknown)!r}")
         allow = set(langs)
         all_langs = [lang for lang in all_langs if lang in allow]
 
     key_col = str(config.get("keyColumn") or "").strip() or None
 
     columns, rows = _read_csv(source_csv)
+    all_rows = rows
+    rows = select_rows(rows, base_col, only_keys)
     if base_col not in columns:
         raise SystemExit(
             f"Invalid CSV: missing base column '{base_col}'. Columns: {', '.join(columns)}"
@@ -145,11 +132,11 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
     base_rows = [row for row in rows if (row.get(base_col) or "").strip()]
     phrase_to_idxs: dict[str, list[int]] = defaultdict(list)
     for idx, row in enumerate(rows):
-        phrase = (row.get(base_col) or "").strip()
-        if phrase:
+        phrase = row.get(base_col) or ""
+        if phrase.strip():
             phrase_to_idxs[phrase].append(idx)
 
-    base_phrase_counts = Counter((row.get(base_col) or "").strip() for row in base_rows)
+    base_phrase_counts = Counter(row.get(base_col) or "" for row in base_rows)
     duplicate_base_phrases = sum(1 for _, c in base_phrase_counts.items() if c > 1)
 
     duplicate_key_values = 0
@@ -169,11 +156,32 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
         duplicate_base_phrases=duplicate_base_phrases,
         key_col=key_col if (key_col in columns if key_col else False) else None,
         duplicate_key_values=duplicate_key_values,
+        checked_keys=list(dict.fromkeys(row.get(base_col, "") for row in base_rows)),
     )
+    glossary = _lint_json(project_dir / "glossary.json")
+    report.issues = lint_rows(base_rows, base_col, all_langs, config, glossary)
+    # A glossary edit also affects existing phrases outside this translation run.
+    # Track each locale separately so reviewing references cannot mask changes for others.
+    previous = _lint_json(project_dir / "lint-glossary.json")
+    current_rules = {rule.term: rule for rule in glossary_rules(glossary)}
+    for lang in all_langs:
+        if lang not in previous:
+            continue  # First scoped run establishes a baseline without auditing historical data.
+        current_fingerprints = glossary_fingerprints(glossary, lang)
+        changed = [rule for term, rule in current_rules.items()
+                   if previous[lang].get(term) != current_fingerprints[term]]
+        affected = [row for row in all_rows if (only_keys is not None and row.get(base_col, "") not in only_keys)
+                    and any(rule.spans(row.get(base_col, "")) for rule in changed)]
+        report.checked_keys = list(dict.fromkeys([*report.checked_keys, *(row.get(base_col, "") for row in affected)]))
+        changed_glossary = {"manual": {rule.term: rule.data for rule in changed}}
+        for finding in lint_glossary(changed_glossary, affected, base_col, [lang]):
+            report.issues.append(issue(finding["source"], lang, finding["translation"], "glossary",
+                                       f"changed rule for {finding['term']!r}: approved form is missing",
+                                       severity=finding["severity"], expected=finding["allowed_forms"]))
 
     for lang in all_langs:
         lr = LangReport(lang=lang, status="OK", base_rows=len(base_rows), unique_phrases=len(phrase_to_idxs))
-        length_opts = _length_options(config, lang)
+        length_opts = length_options(config, lang)
         if lang not in columns:
             lr.status = "MISSING_COLUMN"
             report.per_language.append(lr)
@@ -181,7 +189,7 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
 
         # CSV stats
         for row in base_rows:
-            phrase = (row.get(base_col) or "").strip()
+            phrase = row.get(base_col) or ""
             cell = row.get(lang) or ""
             cell_s = str(cell).strip()
             if not cell_s:
@@ -243,6 +251,8 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
         # Progress stats
         progress_path = project_dir / lang / "progress.json"
         progress = _read_json_dict(progress_path)
+        if progress is not None and only_keys is not None:
+            progress = {key: value for key, value in progress.items() if key in only_keys}
         if progress is None:
             lr.progress_entries = None
             lr.progress_invalid_values = None
@@ -278,14 +288,22 @@ def audit_project(*, project_dir: Path, langs: list[str] | None, max_samples: in
 
             if csv_vals_valid and not pval_valid:
                 csv_not_in_progress += 1
+                report.issues.append(issue(phrase, lang, next(iter(csv_vals_valid)), "csv_without_progress",
+                                           "CSV translation has no valid progress entry", severity="warning"))
             if pval_valid and not csv_vals_valid:
                 progress_not_in_csv += 1
+                report.issues.append(issue(phrase, lang, "", "progress_without_csv",
+                                           "valid progress entry is absent from CSV", severity="warning", expected=pval))
 
             if len(csv_vals_valid) > 1:
                 conflicts += 1
+                report.issues.append(issue(phrase, lang, "; ".join(sorted(csv_vals_valid)), "csv_conflict",
+                                           "same source has conflicting CSV translations"))
 
-            if pval_valid and csv_vals_valid and (pval not in csv_vals_valid):
+            if pval_valid and csv_vals_valid and (str(pval).strip() not in csv_vals_valid):
                 mismatches += 1
+                report.issues.append(issue(phrase, lang, "; ".join(sorted(csv_vals_valid)), "progress_mismatch",
+                                           "CSV and progress translations differ", expected=pval))
                 if max_samples and len(lr.samples.get("progress_vs_csv_mismatches", [])) < max_samples:
                     sample = {
                         "phrase": phrase,
@@ -388,22 +406,39 @@ def main() -> int:
         action="store_true",
         help="With --fail, also treat over-long UI labels as issues",
     )
+    parser.add_argument("--only-keys-file", type=Path, help="JSON array of source phrases to audit")
+    parser.add_argument("--issues-only", action="store_true", help="Only findings, not successful locales")
+    parser.add_argument("--remember-glossary", action="store_true", help="Record audited glossary per locale when no exact errors remain")
     args = parser.parse_args()
 
     project_dir = Path(args.project_dir).resolve()
     langs = [s.strip() for s in str(args.langs).split(",") if s.strip()] if args.langs else None
 
-    report = audit_project(project_dir=project_dir, langs=langs, max_samples=args.max_samples)
+    report = audit_project(project_dir=project_dir, langs=langs, max_samples=args.max_samples,
+                           only_keys=load_keys(args.only_keys_file))
+    compact = issue_report(report.issues, keys=report.checked_keys, languages=report.languages)
 
     if args.json:
-        print(json.dumps(asdict(report), ensure_ascii=False, indent=2))
+        print(json.dumps(compact if args.issues_only else asdict(report), ensure_ascii=False, indent=2))
+    elif args.issues_only:
+        print(f"lint: {compact['errors']} errors, {compact['warnings']} warnings")
+        for item in report.issues:
+            print(f"[{item['severity']}] {item['language']} · {item['key']!r}: {item['code']}: {item['reason']}; translation={item['translation']!r}; expected={item['expected']!r}")
     else:
         _print_report(report)
 
+    if args.remember_glossary and not compact["errors"]:
+        glossary = _lint_json(project_dir / "glossary.json")
+        remembered = _lint_json(project_dir / "lint-glossary.json")
+        remembered.update({lang: glossary_fingerprints(glossary, lang) for lang in report.languages})
+        target = project_dir / "lint-glossary.json"
+        temporary = target.with_suffix(".tmp")
+        temporary.write_text(json.dumps(remembered, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        temporary.replace(target)
     if not args.fail:
         return 0
 
-    issues = False
+    issues = bool(compact["errors"])
     for lr in report.per_language:
         if lr.status != "OK":
             issues = True
@@ -420,4 +455,3 @@ def main() -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main())
-

@@ -8,6 +8,7 @@ from lib.failure_reporting import (
     make_failure_record,
 )
 from lib.envelope import BatchEnvelope, EnvelopeBuilder
+from lib.lint import select_rows
 from lib.PromptManager import PromptManager
 from lib.TranslationTool import (
     BatchErrorInfo,
@@ -551,6 +552,7 @@ class TranslationProject:
         request_timeout: float = 120.0,
     ) -> None:
         translations = await self.storage.load_translations(self.project_id)
+        select_rows(translations, self.base_language, only_keys)
         envelope_builder = EnvelopeBuilder(
             await self.storage.load_glossary(self.project_id),
             translations,

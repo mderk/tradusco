@@ -91,6 +91,22 @@ def test_exact_errors_and_advisory_warnings_are_separate():
     assert not lint_rows(rows[1:], "en", ["ru"], {}, keep)
 
 
+def test_scoped_lint_only_scans_selected_glossary_rows(monkeypatch):
+    rows = [{"en": "Selected", "ru": "Выбрано"}, {"en": "Unrelated", "ru": "Другое"}]
+    scanned = []
+
+    def scan(_glossary, selected_rows, _base, _languages):
+        scanned.extend(selected_rows)
+        return []
+
+    monkeypatch.setattr("lib.lint.lint_glossary", scan)
+    lint_rows(rows, "en", ["ru"], {}, {}, only_cells={("Selected", "ru")})
+    assert scanned == rows[:1]
+    scanned.clear()
+    lint_rows(rows, "en", ["ru"], {}, {})
+    assert scanned == rows
+
+
 def test_audit_is_scoped_and_csv_without_progress_is_only_a_warning(tmp_path):
     engine = project(tmp_path, [{"en": "Get dates with Zara!", "ru": "Открой свидания с Зарой!"},
                                 {"en": "Old {n}", "ru": "Старое"}])

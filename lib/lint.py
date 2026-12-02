@@ -124,7 +124,9 @@ def lint_rows(rows: list[dict], base: str, languages: list[str], config: dict, g
                             remaining = remaining[:start] + remaining[end:]
                 if re.search(r"[^\W\d_]", remaining):
                     add("unchanged_source", "long phrase is identical to the source", severity="warning")
-    for finding in lint_glossary(glossary, rows, base, languages):
+    glossary_sources = None if only_cells is None else {source for source, _ in only_cells}
+    glossary_rows = rows if glossary_sources is None else (row for row in rows if row.get(base, "") in glossary_sources)
+    for finding in lint_glossary(glossary, glossary_rows, base, languages):
         if only_cells is not None and (finding["source"], finding["language"]) not in only_cells:
             continue
         findings.append(issue(finding["source"], finding["language"], finding["translation"], "glossary",
